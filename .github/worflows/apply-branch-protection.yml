@@ -1,0 +1,270 @@
+name: Apply Branch, Tag & Environment Protections
+
+on:
+  # Manual run to (re)apply protections (recommended right after repo is created)
+  workflow_dispatch:
+    inputs:
+      critical_repo:
+        description: 'If true, require 2 PR approvals; if false, require 1'
+        required: true
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+      required_status_checks_csv:
+        description: 'Comma-separated required status contexts (override defaults)'
+        required: false
+        type: string
+      production_environment_name:
+        description: 'Environment name that gates PROD deploys'
+        required: true
+        default: 'production'
+        type: string
+      environment_reviewer_teams_csv:
+        description: 'Comma-separated org team slugs allowed to approve PROD deploys (e.g. platform,secops)'
+        required: false
+        type: string
+      environment_reviewer_users_csv:
+        description: 'Comma-separated GitHub usernames allowed to approve PROD deploys'
+        required: false
+        type: string
+
+  # Auto-apply when new branches are created; only acts on main or release/*
+  create:
+    types: [created]
+
+permissions:
+  contents: read
+  administration: write          # Needed for branch and tag protections
+  metadata: read
+  deployments: write             # Needed to configure environment protection
+
+env:
+  # Default required status checks per your standard.
+  DEFAULT_REQUIRED_CONTEXTS: build,unit-tests,lint,sast,coverage-80
+  # Patterns we protect
+  BRANCH_PATTERNS: main,release/*
+  TAG_PATTERN: v*
+
+jobs:
+  protect:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve admin token
+        id: token
+        run: |
+          echo "token=${{ secrets.GITHUB_TOKEN }}" >> $GITHUB_OUTPUT
+
+      - name: Compute required status checks
+        id: contexts
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.required_status_checks_csv || '' }}" ]; then
+            CSV="${{ github.event.inputs.required_status_checks_csv }}"
+          else
+            CSV="${DEFAULT_REQUIRED_CONTEXTS}"
+          fi
+          # Normalize and JSON-encode array
+          ARR=$(python3 - <<'PY'
+import os, json
+csv = os.environ['CSV']
+vals = [v.strip() for v in csv.split(',') if v.strip()]
+print(json.dumps(vals))
+PY
+)
+          echo "json=${ARR}" >> $GITHUB_OUTPUT
+
+      - name: Determine branches to protect (main + release/*)
+        id: branches
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.token.outputs.token }}
+          script: |
+            const patterns = (process.env.BRANCH_PATTERNS || 'main,release/*')
+              .split(',').map(s => s.trim()).filter(Boolean);
+
+            // If triggered by branch creation, protect only if it matches our patterns
+            if (context.eventName === 'create' && context.payload.ref_type === 'branch') {
+              const newBranch = context.payload.ref;
+              const match = (name, pat) => {
+                if (pat.endsWith('/*')) {
+                  return name.startsWith(pat.slice(0, -1));
+                }
+                return name === pat;
+              };
+              const matched = patterns.some(p => match(newBranch, p));
+              core.setOutput('branches', JSON.stringify(matched ? [newBranch] : []));
+              return;
+            }
+
+            // Manual run: enumerate all branches and include any matching patterns
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            let branches = [];
+            for await (const res of github.paginate.iterator(
+              github.rest.repos.listBranches, { owner, repo, per_page: 100 }
+            )) {
+              branches.push(...res.data.map(b => b.name));
+            }
+
+            // Filter by patterns; always include 'main' even if empty
+            const unique = new Set(branches);
+            unique.add('main');
+            const match = (name, pat) => {
+              if (pat.endsWith('/*')) return name.startsWith(pat.slice(0, -1));
+              return name === pat;
+            };
+            const selected = [...unique].filter(b => patterns.some(p => match(b, p)));
+
+            core.info(`Branches to protect: ${selected.join(', ') || '(none)'}`);
+            core.setOutput('branches', JSON.stringify(selected));
+
+      - name: Apply branch protections
+        if: ${{ steps.branches.outputs.branches != '[]' }}
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.token.outputs.token }}
+          script: |
+            const owner = context.repo.owner;
+            const repo  = context.repo.repo;
+
+            const branches = JSON.parse(core.getInput('branches'));
+            const contexts = JSON.parse(process.env.REQUIRED_CONTEXTS_JSON || '[]');
+
+            const isCritical = (core.getInput('critical_repo') || 'true') === 'true';
+            const approvals  = isCritical ? 2 : 1;
+
+            // Map contexts from previous step into env to avoid JSON quoting issues
+            // (We pass it via env below.)
+
+            for (const branch of branches) {
+              try {
+                // Standard branch protection
+                await github.request('PUT /repos/{owner}/{repo}/branches/{branch}/protection', {
+                  owner, repo, branch,
+                  required_status_checks: {
+                    strict: true,               // Require branches up to date
+                    contexts: contexts
+                  },
+                  enforce_admins: true,
+                  required_pull_request_reviews: {
+                    required_approving_review_count: approvals,
+                    require_code_owner_reviews: true,   // CODEOWNERS review required
+                    dismiss_stale_reviews: true,        // Dismiss stale approvals on new commits
+                    require_last_push_approved: false
+                  },
+                  restrictions: null,
+                  allow_force_pushes: false,           // Force pushes disabled
+                  allow_deletions: false,              // Deletions disabled
+                  required_linear_history: true,
+                  block_creations: false,
+                  lock_branch: false,
+                  allow_fork_syncing: false,
+                  required_conversation_resolution: true, // All threads resolved
+                  mediaType: { previews: ['luke-cage', 'zzzax'] }
+                });
+
+                // Require signed commits (separate endpoint / preview header)
+                try {
+                  await github.request('POST /repos/{owner}/{repo}/branches/{branch}/protection/required_signatures', {
+                    owner, repo, branch,
+                    mediaType: { previews: ['zzzax'] }
+                  });
+                } catch (e) {
+                  core.warning(`Could not enable signed commits on '${branch}': ${e.message}`);
+                }
+
+                core.info(`✅ Applied protection to '${branch}'`);
+              } catch (err) {
+                core.warning(`⚠️ Failed to protect '${branch}': ${err.message}`);
+              }
+            }
+          env:
+            REQUIRED_CONTEXTS_JSON: ${{ steps.contexts.outputs.json }}
+
+      - name: Protect release tags (pattern v*)
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.token.outputs.token }}
+          script: |
+            const owner = context.repo.owner;
+            const repo  = context.repo.repo;
+            const pattern = process.env.TAG_PATTERN || 'v*';
+
+            // Create tag protection for pattern (idempotent; errors if duplicate)
+            try {
+              await github.request('POST /repos/{owner}/{repo}/tags/protection', {
+                owner, repo,
+                pattern
+              });
+              core.info(`✅ Tag protection created for pattern '${pattern}'`);
+            } catch (e) {
+              if (e.status === 422 || (e.message || '').includes('already exists')) {
+                core.info(`ℹ️ Tag protection for '${pattern}' already exists`);
+              } else {
+                core.warning(`⚠️ Could not configure tag protection '${pattern}': ${e.message}`);
+              }
+            }
+
+      - name: Configure PROD environment reviewers
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.token.outputs.token }}
+          script: |
+            const owner = context.repo.owner;
+            const repo  = context.repo.repo;
+
+            const envName = core.getInput('production_environment_name') || 'production';
+            const teamSlugsCsv = core.getInput('environment_reviewer_teams_csv') || '';
+            const userNamesCsv = core.getInput('environment_reviewer_users_csv') || '';
+
+            // If no reviewers provided, create env (if missing) with no restrictions but warn.
+            const teamSlugs = teamSlugsCsv.split(',').map(s => s.trim()).filter(Boolean);
+            const userLogins = userNamesCsv.split(',').map(s => s.trim()).filter(Boolean);
+
+            // Resolve team and user IDs (GitHub requires reviewer IDs)
+            const reviewers = [];
+
+            for (const slug of teamSlugs) {
+              try {
+                const { data: team } = await github.rest.teams.getByName({
+                  org: owner,
+                  team_slug: slug
+                });
+                reviewers.push({ type: 'Team', id: team.id });
+              } catch (e) {
+                core.warning(`Team '${slug}' not found in org '${owner}': ${e.message}`);
+              }
+            }
+
+            for (const login of userLogins) {
+              try {
+                const { data: user } = await github.rest.users.getByUsername({ username: login });
+                reviewers.push({ type: 'User', id: user.id });
+              } catch (e) {
+                core.warning(`User '${login}' not found: ${e.message}`);
+              }
+            }
+
+            // Note: GitHub Environments require an explicit reviewer list.
+            // It enforces approvals from ANY of the listed reviewers (minimum 1).
+            // To achieve "2 approvers" operationally, include a team that enforces 2 approvals
+            // via your internal policy, or use a deployment protection app. We still set reviewers here.
+
+            try {
+              await github.request('PUT /repos/{owner}/{repo}/environments/{environment_name}', {
+                owner, repo, environment_name: envName,
+                wait_timer: 0,
+                reviewers: reviewers,
+                deployment_branch_policy: {
+                  protected_branches: true,   // Only from protected branches
+                  custom_branch_policies: false
+                }
+              });
+              core.info(`✅ Environment '${envName}' configured with reviewers (${reviewers.length})`);
+              if (reviewers.length < 1) {
+                core.warning(`No environment reviewers configured. Provide team/user reviewers to gate PROD deploys.`);
+              }
+            } catch (e) {
+              core.warning(`⚠️ Could not configure environment '${envName}': ${e.message}`);
+            }
